@@ -12,7 +12,7 @@ import sys
 from dataclasses import dataclass
 from typing import Sequence
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 CHUNK_SIZE = 1024 * 1024
 
 
@@ -25,6 +25,8 @@ class Member:
     path: str
     device: int
     inode: int
+    directory_ids: tuple[tuple[int, int], ...]
+    observed_signature: tuple[int, ...]
 
 
 def identity(st: os.stat_result) -> tuple[int, int]:
@@ -55,6 +57,8 @@ def dir_flags() -> int:
 
 
 def open_root(path: str) -> tuple[int, str]:
+    if not path:
+        raise ValueError("directory must not be empty; use . to scan the working directory")
     # Do not canonicalize symlinks or use resolve(); reject ambiguous parent paths.
     if ".." in path.split(os.sep):
         raise ValueError("parent components ('..') are not accepted")
@@ -126,6 +130,29 @@ def hash_regular(parent: int, name: str, seen: os.stat_result) -> str:
         os.close(anchor)
 
 
+def revalidate_member(root: int, member: Member) -> None:
+    """Check the observed regular entry's metadata through its original parents."""
+    *parts, name = member.path.split("/")
+    parent = reopen_directory(root, tuple(parts), member.directory_ids)
+    try:
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(current.st_mode)
+                or signature(current) != member.observed_signature):
+            raise ChangedDuringScan("duplicate candidate changed after hashing")
+    finally:
+        os.close(parent)
+
+
+def verify_root(path: str, expected: tuple[int, int]) -> None:
+    """Ensure the named root still resolves to the original directory."""
+    fd, _ = open_root(path)
+    try:
+        if identity(os.fstat(fd)) != expected:
+            raise ChangedDuringScan("scan root replaced")
+    finally:
+        os.close(fd)
+
+
 def inventory(root: str) -> dict:
     if not supported():
         raise RuntimeError("secure descriptor-based scanning requires Linux and /proc/self/fd")
@@ -157,6 +184,7 @@ def inventory(root: str) -> dict:
             try:
                 stats["directories"] += 1
                 try:
+                    directory_before = signature(os.fstat(current_fd))
                     names = sorted(os.listdir(current_fd))
                 except OSError as exc:
                     warn(parts, exc)
@@ -185,15 +213,40 @@ def inventory(root: str) -> dict:
                             stats["files_hashed"] += 1
                             stats["bytes_hashed"] += observed.st_size
                             grouped[(observed.st_size, digest)].append(
-                                Member("/".join(relative), observed.st_dev, observed.st_ino)
+                                Member("/".join(relative), observed.st_dev, observed.st_ino,
+                                       ids, signature(observed))
                             )
                         else:
                             stats["special_files_skipped"] += 1
                     except (OSError, ChangedDuringScan) as exc:
                         warn(relative, exc)
+                try:
+                    if signature(os.fstat(current_fd)) != directory_before:
+                        raise ChangedDuringScan("directory changed while being listed or scanned")
+                except (OSError, ChangedDuringScan) as exc:
+                    warn(parts, exc)
                 stack.extend(reversed(children))
             finally:
                 os.close(current_fd)
+        # This is a metadata recheck, not a second hash or atomic snapshot.
+        # Do not report obsolete candidate paths after other files were read.
+        try:
+            verify_root(root_path, root_id)
+            for key, members in grouped.items():
+                if len(members) < 2:
+                    continue
+                valid_members = []
+                for member in members:
+                    try:
+                        revalidate_member(root_fd, member)
+                        valid_members.append(member)
+                    except (OSError, ChangedDuringScan) as exc:
+                        warn(tuple(member.path.split("/")), exc)
+                grouped[key] = valid_members
+            verify_root(root_path, root_id)
+        except (OSError, ChangedDuringScan) as exc:
+            warn((), exc)
+            grouped.clear()
     finally:
         os.close(root_fd)
 
@@ -229,7 +282,7 @@ def print_text(report: dict) -> None:
     q = lambda value: json.dumps(value, ensure_ascii=True)
     print("Read-only duplicate inventory")
     print("Root:", q(report["root"]))
-    print("Scan:", "complete (within scope)" if report["complete"] else "incomplete")
+    print("Scan:", "finished (no errors detected within scope)" if report["complete"] else "incomplete (errors detected)")
     for key, value in report["summary"].items():
         print(f"  {key}: {value}")
     print(f"Identical-content groups: {len(report['duplicate_groups'])}")

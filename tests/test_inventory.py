@@ -205,6 +205,99 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 di.inventory(str(self.root))
 
+    def test_empty_argument_does_not_scan_working_directory(self):
+        proc = invoke("", "--format", "json")
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("directory must not be empty", proc.stderr)
+
+    def test_stale_duplicate_member_omitted_at_end(self):
+        a = self.add("a", b"same")
+        self.add("b", b"same")
+        self.add("c", b"same")
+        original = di.hash_regular
+        def mutate_after_hash(parent, name, seen):
+            digest = original(parent, name, seen)
+            if name == "c":
+                a.write_bytes(b"new and longer")
+            return digest
+        with patch.object(di, "hash_regular", side_effect=mutate_after_hash):
+            report = di.inventory(str(self.root))
+        self.assertFalse(report["complete"])
+        self.assertIn("a", {e["path"] for e in report["errors"]})
+        group, = report["duplicate_groups"]
+        self.assertEqual(group["objects"], [["b"], ["c"]])
+        self.assertEqual(report["summary"]["files_hashed"], 3)
+
+    def test_stale_duplicate_pair_disappears_after_symlink_replacement(self):
+        a = self.add("a", b"same")
+        self.add("b", b"same")
+        outside = self.base / "outside"
+        outside.write_bytes(b"same")
+        original = di.hash_regular
+        def mutate_after_hash(parent, name, seen):
+            digest = original(parent, name, seen)
+            if name == "b":
+                a.unlink()
+                os.symlink(outside, a)
+            return digest
+        with patch.object(di, "hash_regular", side_effect=mutate_after_hash):
+            report = di.inventory(str(self.root))
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["duplicate_groups"], [])
+        self.assertIn("a", {e["path"] for e in report["errors"]})
+
+    def test_candidate_parent_replaced_before_final_revalidation(self):
+        self.add("a/first", b"same")
+        self.add("b/second", b"same")
+        original = di.hash_regular
+        def mutate_after_hash(parent, name, seen):
+            digest = original(parent, name, seen)
+            if name == "second":
+                (self.root / "a").rename(self.base / "old_a")
+                (self.root / "a").mkdir()
+                (self.root / "a" / "first").write_bytes(b"same")
+            return digest
+        with patch.object(di, "hash_regular", side_effect=mutate_after_hash):
+            report = di.inventory(str(self.root))
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["duplicate_groups"], [])
+        self.assertIn("a/first", {e["path"] for e in report["errors"]})
+
+    def test_named_root_replaced_before_final_revalidation(self):
+        self.add("a", b"same")
+        self.add("b", b"same")
+        original = di.hash_regular
+        def mutate_after_hash(parent, name, seen):
+            digest = original(parent, name, seen)
+            if name == "b":
+                self.root.rename(self.base / "old_root")
+                self.root.mkdir()
+            return digest
+        with patch.object(di, "hash_regular", side_effect=mutate_after_hash):
+            report = di.inventory(str(self.root))
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["duplicate_groups"], [])
+        self.assertIn(".", {e["path"] for e in report["errors"]})
+
+    def test_new_entry_during_listing_produces_warning(self):
+        self.add("a", b"same")
+        self.add("b", b"same")
+        original = di.os.listdir
+        def mutate_after_listing(fd):
+            names = original(fd)
+            self.add("new", b"same")
+            return names
+        # Patching listdir also changes its identity in supports_fd; platform
+        # support is independently checked by the test class decorator.
+        with patch.object(di, "supported", return_value=True), \
+                patch.object(di.os, "listdir", side_effect=mutate_after_listing):
+            report = di.inventory(str(self.root))
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["summary"]["files_hashed"], 2)
+        self.assertTrue(any(e["path"] == "." and "directory changed" in e["error"]
+                            for e in report["errors"]))
+
     def test_chunk_boundaries(self):
         data = bytes(range(256)) * 4097
         self.add("a", data)
